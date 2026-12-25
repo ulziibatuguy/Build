@@ -1,0 +1,325 @@
+name: Build app
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Make the app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flutter create --platforms=android --project-name jingle_player app
+          cd app
+          flutter pub add 'file_picker:^13.6.3' 'audioplayers:^6.8.1' path_provider
+          sed -i 's/android:label="[^"]*"/android:label="Jingle Player"/' android/app/src/main/AndroidManifest.xml
+          mkdir fonts
+          curl -fsSL -o fonts/Monocraft.ttf https://cdn.jsdelivr.net/gh/IdreesInc/Monocraft@main/dist/Monocraft-ttf/Monocraft.ttf
+          sed -i 's|^  uses-material-design: true|&\n  fonts:\n    - family: Monocraft\n      fonts:\n        - asset: fonts/Monocraft.ttf|' pubspec.yaml
+          cat > lib/main.dart <<'EOF'
+          import 'dart:io';
+          import 'dart:math';
+          import 'package:flutter/material.dart';
+          import 'package:file_picker/file_picker.dart';
+          import 'package:audioplayers/audioplayers.dart';
+          import 'package:path_provider/path_provider.dart';
+
+          const red = Color(0xFFB3202A), green = Color(0xFF14543A), gold = Color(0xFFF0BD45);
+          const night = Color(0xFF0B1026), pine = Color(0xFF10281F), panel = Color(0xDD1D3B33);
+          const bevel = Border(
+              top: BorderSide(color: Colors.white38, width: 3),
+              left: BorderSide(color: Colors.white38, width: 3),
+              bottom: BorderSide(color: Colors.black54, width: 4),
+              right: BorderSide(color: Colors.black54, width: 4));
+
+          void main() => runApp(MaterialApp(
+              debugShowCheckedModeBanner: false,
+              theme: ThemeData(
+                  fontFamily: 'Monocraft',
+                  colorScheme: ColorScheme.fromSeed(
+                      seedColor: red, brightness: Brightness.dark, primary: gold, surface: pine)),
+              home: const Home()));
+
+          String title(String s) => s.replaceAll(RegExp(r'\.[^.]+$'), '');
+          String time(Duration d) => '${d.inMinutes}:${(d.inSeconds % 60).toString().padLeft(2, '0')}';
+
+          Widget block(Widget child, [Color color = panel]) => Container(
+              margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+              decoration: BoxDecoration(color: color, border: bevel),
+              child: Material(type: MaterialType.transparency, child: child));
+
+          class Home extends StatefulWidget {
+            const Home({super.key});
+            @override
+            State<Home> createState() => _HomeState();
+          }
+
+          class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
+            final player = AudioPlayer();
+            late final snow =
+                AnimationController(vsync: this, duration: const Duration(seconds: 14))..repeat();
+            late Directory dir;
+            late File favFile;
+            List<String> songs = [];
+            Set<String> favs = {};
+            String? now;
+            String query = '';
+            bool ready = false, playing = false, shuffle = false, repeat = false, onlyFavs = false;
+            Duration pos = Duration.zero, len = Duration.zero;
+
+            @override
+            void initState() {
+              super.initState();
+              load();
+              player.onPlayerStateChanged
+                  .listen((s) => setState(() => playing = s == PlayerState.playing));
+              player.onPositionChanged.listen((d) => setState(() => pos = d));
+              player.onDurationChanged.listen((d) => setState(() => len = d));
+              player.onPlayerComplete.listen((_) => repeat ? play(now!) : step(1));
+            }
+
+            Future<void> load() async {
+              final root = await getApplicationDocumentsDirectory();
+              dir = await Directory('${root.path}/songs').create(recursive: true);
+              favFile = File('${root.path}/favs.txt');
+              if (await favFile.exists()) favs = (await favFile.readAsLines()).toSet();
+              refresh();
+            }
+
+            void refresh() {
+              songs = dir.listSync().map((f) => f.path.split('/').last).toList();
+              songs.sort();
+              setState(() => ready = true);
+            }
+
+            List<String> get shown => songs
+                .where((s) =>
+                    (!onlyFavs || favs.contains(s)) && s.toLowerCase().contains(query.toLowerCase()))
+                .toList();
+
+            Future<void> add() async {
+              final files = await FilePicker.pickFiles(type: FileType.audio);
+              for (final f in files) {
+                await File('${dir.path}/${f.name}').writeAsBytes(await f.readAsBytes());
+              }
+              refresh();
+            }
+
+            Future<void> play(String name) async {
+              setState(() {
+                now = name;
+                pos = len = Duration.zero;
+              });
+              await player.stop();
+              await player.play(DeviceFileSource('${dir.path}/$name'));
+            }
+
+            void step(int d) {
+              final list = shown.isEmpty ? songs : shown;
+              if (list.isEmpty) return;
+              final i = shuffle ? Random().nextInt(list.length) : list.indexOf(now ?? '') + d;
+              play(list[i % list.length]);
+            }
+
+            void star(String s) {
+              setState(() {
+                if (!favs.remove(s)) favs.add(s);
+              });
+              favFile.writeAsString(favs.join('\n'));
+            }
+
+            Future<void> removeSong(String s) async {
+              final ok = await showDialog<bool>(
+                  context: context,
+                  builder: (c) => AlertDialog(
+                          shape: const RoundedRectangleBorder(),
+                          title: const Text('Дууг устгах уу?'),
+                          content: Text(title(s)),
+                          actions: [
+                            TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Үгүй')),
+                            TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('Устгах')),
+                          ]));
+              if (ok != true) return;
+              if (s == now) {
+                await player.stop();
+                now = null;
+              }
+              await File('${dir.path}/$s').delete();
+              favs.remove(s);
+              refresh();
+            }
+
+            Widget btn(IconData i, VoidCallback f, [Color c = Colors.white]) =>
+                IconButton(icon: Icon(i, color: c, size: 32), onPressed: f);
+
+            Widget bar() {
+              final total = max(1, len.inMilliseconds);
+              return block(
+                  SafeArea(
+                      top: false,
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        const SizedBox(height: 12),
+                        Text(title(now!), maxLines: 1, overflow: TextOverflow.ellipsis),
+                        Slider(
+                            max: total.toDouble(),
+                            value: min(pos.inMilliseconds, total).toDouble(),
+                            onChanged: (v) => player.seek(Duration(milliseconds: v.toInt()))),
+                        Text('${time(pos)} / ${time(len)}', style: const TextStyle(fontSize: 12)),
+                        Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+                          btn(Icons.shuffle, () => setState(() => shuffle = !shuffle),
+                              shuffle ? gold : Colors.white54),
+                          btn(Icons.skip_previous, () => step(-1)),
+                          btn(playing ? Icons.pause : Icons.play_arrow,
+                              () => playing ? player.pause() : player.resume(), gold),
+                          btn(Icons.skip_next, () => step(1)),
+                          btn(Icons.repeat_one, () => setState(() => repeat = !repeat),
+                              repeat ? gold : Colors.white54),
+                        ]),
+                      ])),
+                  green);
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              final list = ready ? shown : <String>[];
+              return Scaffold(
+                backgroundColor: night,
+                appBar: AppBar(backgroundColor: red, title: const Text('Jingle Player'), actions: [
+                  btn(onlyFavs ? Icons.star : Icons.star_border,
+                      () => setState(() => onlyFavs = !onlyFavs), gold),
+                ]),
+                floatingActionButton: FloatingActionButton.extended(
+                    backgroundColor: red,
+                    foregroundColor: Colors.white,
+                    shape: const RoundedRectangleBorder(
+                        side: BorderSide(color: Colors.white38, width: 3)),
+                    onPressed: ready ? add : null,
+                    icon: const Icon(Icons.add),
+                    label: const Text('Дуу нэмэх')),
+                bottomNavigationBar: now == null ? null : bar(),
+                body: Container(
+                  decoration: const BoxDecoration(
+                      gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [night, pine])),
+                  child: Stack(children: [
+                    Column(children: [
+                      block(
+                          Padding(
+                              padding: const EdgeInsets.all(14),
+                              child: Row(children: [
+                                CustomPaint(size: const Size(72, 88), painter: Tree()),
+                                const SizedBox(width: 16),
+                                Expanded(
+                                    child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                      const Text('Зул сарын мэнд!',
+                                          style: TextStyle(fontSize: 18, color: gold)),
+                                      const SizedBox(height: 8),
+                                      Text('${songs.length} дуу'),
+                                    ])),
+                              ])),
+                          green),
+                      Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: TextField(
+                              onChanged: (v) => setState(() => query = v),
+                              decoration: const InputDecoration(
+                                  filled: true,
+                                  fillColor: panel,
+                                  border: OutlineInputBorder(borderRadius: BorderRadius.zero),
+                                  prefixIcon: Icon(Icons.search),
+                                  hintText: 'Дуу хайх'))),
+                      Expanded(
+                          child: list.isEmpty
+                              ? const Center(
+                                  child: Text('🎁 Одоогоор дуу алга', textAlign: TextAlign.center))
+                              : ListView.builder(
+                                  padding: const EdgeInsets.only(bottom: 90),
+                                  itemCount: list.length,
+                                  itemBuilder: (_, i) {
+                                    final s = list[i];
+                                    return block(ListTile(
+                                        leading: Text(s == now ? '🔔' : '🎁',
+                                            style: const TextStyle(fontSize: 24)),
+                                        title: Text(title(s),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(color: s == now ? gold : Colors.white)),
+                                        onTap: () => play(s),
+                                        onLongPress: () => removeSong(s),
+                                        trailing: btn(
+                                            favs.contains(s) ? Icons.star : Icons.star_border,
+                                            () => star(s),
+                                            gold)));
+                                  })),
+                    ]),
+                    IgnorePointer(
+                        child: AnimatedBuilder(
+                            animation: snow,
+                            builder: (context, child) =>
+                                CustomPaint(size: Size.infinite, painter: Snow(snow.value)))),
+                  ]),
+                ),
+              );
+            }
+          }
+
+          class Tree extends CustomPainter {
+            @override
+            void paint(Canvas canvas, Size size) {
+              const rows = [
+                '....Y....', '...GGG...', '..GRGGG..', '...GGG...', '..GGGYG..', '.GGRGGGG.',
+                '..GGGGG..', '.GYGGGRG.', 'GGGGGGGGG', '....B....', '....B....'
+              ];
+              const colors = {'Y': gold, 'G': Color(0xFF4CB86E), 'R': red, 'B': Color(0xFF8B5A2B)};
+              final u = size.height / rows.length;
+              for (var y = 0; y < rows.length; y++) {
+                for (var x = 0; x < rows[y].length; x++) {
+                  final color = colors[rows[y][x]];
+                  if (color != null) {
+                    canvas.drawRect(Rect.fromLTWH(x * u, y * u, u, u), Paint()..color = color);
+                  }
+                }
+              }
+            }
+
+            @override
+            bool shouldRepaint(Tree old) => false;
+          }
+
+          class Snow extends CustomPainter {
+            Snow(this.t);
+            final double t;
+            @override
+            void paint(Canvas canvas, Size size) {
+              final paint = Paint()..color = Colors.white54;
+              for (var i = 0; i < 40; i++) {
+                final y = ((i * 61 % 100) / 100 + t * (1 + i % 3)) % 1;
+                final side = 3.0 + i % 3 * 1.5;
+                canvas.drawRect(
+                    Rect.fromLTWH((i * 37 % 100) / 100 * size.width, y * size.height, side, side),
+                    paint);
+              }
+            }
+
+            @override
+            bool shouldRepaint(Snow old) => old.t != t;
+          }
+          EOF
+          flutter build apk --release
+          cp build/app/outputs/flutter-apk/app-release.apk ../JinglePlayer.apk
+          gh release create "v$GITHUB_RUN_NUMBER" ../JinglePlayer.apk --repo "$GITHUB_REPOSITORY" --title "Jingle Player"
